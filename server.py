@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS items(
   read INTEGER DEFAULT 0, UNIQUE(source_id, guid));
 CREATE INDEX IF NOT EXISTS items_pub ON items(published DESC);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS embeddings(item_id INTEGER PRIMARY KEY, vec BLOB);
 """
 
 
@@ -59,7 +60,7 @@ STOP = set("""
 about above after again against also always among another because been before being between both build but can could did does doing done down during each even ever every
 from further get gets getting going had has have having here how however into its itself just keep know like made make makes many may might more most much must need never new next
 not now off once only other our out over own part per same say says should since some such than that the their them then there these they this those through today too under until
-upon use used uses using very want was way well were what when where which while who whom why will with within without would year years yes you your
+upon use used uses using million millions millionen milliarde milliarden billion billions woche wochen week weeks said told tells according reported reports report very want was way well were what when where which while who whom why will with within without would year years yes you your
 aber alle allem allen aller alles also andere anderen anderer anderes auch dass dann dazu dein deine denn der dem den des die das diese diesem diesen dieser dieses doch durch eine einem einen einer eines
 euch eure für gegen haben hatte hier hinter ihre ihrem ihren ihrer ihres ist jede jedem jeden jeder jedes jetzt kann kein keine keinen keiner können machen mehr mein meine muss müssen nach neue neuen neuer neues nicht noch nur oder ohne sagt sein seine seinen seiner seit sich sie sind soll sollen sondern über um und uns unser unsere unter viel viele vom von vor war waren warum was weil weiter wenn wer werden wie wieder wieso wird wir wollen wurde wurden zum zur zwischen
 mal macht gibt geht zeigt steht liegt bleibt wegen bereits immer schon sehr ganz etwa rund laut heute drei zwei
@@ -104,6 +105,10 @@ def topics(rows, source_name, n=3):
 
 class Conn(sqlite3.Connection):
     mute_terms = ()
+
+    def setting(self, key, default=None):
+        row = self.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
 
 
 ctx = threading.local()   # the profile a request thread works on
@@ -223,19 +228,26 @@ def cluster_items(rows):
     return {i: min(g) for g in groups.values() if len(g) > 1 for i in g}
 
 
-TOPIC_MIN = 3          # a topic needs at least this many headlines ...
+# how finely topics are cut, chosen in the Topics view: max = most topics shown, min = smallest topic, edge/attach/merge = meaning engine
+# similarities, wmerge = word engine merge similarity
+LEVELS = {"broad":    {"max": 40, "min": 4, "edge": 0.65, "attach": 0.45, "merge": 0.72, "wmerge": 0.18},
+          "balanced": {"max": 60, "min": 3, "edge": 0.60, "attach": 0.45, "merge": 0.80, "wmerge": 0.22},
+          "fine":     {"max": 120, "min": 2, "edge": 0.60, "attach": 0.45, "merge": 0.85, "wmerge": 0.30}}
+LABEL_MIN_IDF = 2.2    # words more common than this are too generic to name a topic
 TOPIC_MIN_SOURCES = 1  # ... from at least this many sources
 TOPIC_EDGE = 0.15      # minimum cosine similarity between two headlines to be linked
 TOPIC_ATTACH = 0.08     # a leftover headline joins a story at least this similar
-TOPIC_MERGE = 0.22      # stories at least this similar are merged into one broader topic
 TOPIC_KNN = 8          # each headline keeps its closest few links
 
 
-def build_topics(rows, baseline=(), max_topics=60):
-    """rows: dicts with id, title, summary, source_id. Groups headlines into topics: TF-IDF vectors (headline words
+def topics_by_words(rows, baseline=(), level="balanced"):
+    lv = LEVELS.get(level, LEVELS["balanced"])
+    max_topics = lv["max"]
+    """ENGINE 1, the fallback, no dependencies: groups by shared words only. rows: dicts with id, title, summary,
+    source_id. TF-IDF vectors (headline words
     count double, teaser words once; idf is measured over the window plus older `baseline` titles, so everyday
     vocabulary carries no weight), a nearest-neighbour graph, and label propagation to find its communities.
-    Returns ([{label, ids}], unassigned_ids), biggest topic first."""
+    Returns ([{label, ids, stories}], unassigned_ids), biggest topic first."""
     forms = collections.defaultdict(collections.Counter)
     tf = {}
     for r in rows:
@@ -299,14 +311,20 @@ def build_topics(rows, baseline=(), max_topics=60):
     src = {r["id"]: r["source_id"] for r in rows}
 
     def make_label(members):
+        # label words come from the headlines themselves (not teasers) and must be specific: a generic word such as
+        # "said" or "found" is common everywhere, so its idf is low and it can never name a topic
         score = collections.Counter()
         for i in members:
             for t, w in tf[i].items():
-                score[t] += w * idf[t]
-        # a good label word is heavy in the topic and appears in several of its headlines
-        cover = collections.Counter(t for i in members for t in tf[i])
+                if w >= 2.0 and idf[t] >= LABEL_MIN_IDF:
+                    score[t] += idf[t]
+        cover = collections.Counter(t for i in members for t, w in tf[i].items() if w >= 2.0)
         top = [t for t, _ in score.most_common(12) if cover[t] >= max(2, len(members) * 0.25)][:3]
         return " · ".join(forms[t].most_common(1)[0][0] for t in top)
+
+    def label_or_fallback(members):   # merged topics may share few label words
+        return make_label(members) or " · ".join(forms[t].most_common(1)[0][0] for t, _ in sum(
+            (collections.Counter({t: w * idf[t] for i in members for t, w in tf[i].items()}),), collections.Counter()).most_common(2))
 
     def centroid(members):
         c = collections.defaultdict(float)
@@ -324,7 +342,7 @@ def build_topics(rows, baseline=(), max_topics=60):
     # 1. stories: communities with enough headlines from enough sources
     stories, rest = [], []
     for members in sorted(comm.values(), key=len, reverse=True):
-        if len(members) >= TOPIC_MIN and len({src[i] for i in members}) >= TOPIC_MIN_SOURCES and make_label(members):
+        if len(members) >= lv["min"] and len({src[i] for i in members}) >= TOPIC_MIN_SOURCES and make_label(members):
             stories.append(members)
         else:
             rest += members
@@ -339,6 +357,20 @@ def build_topics(rows, baseline=(), max_topics=60):
             stories[best[1]].append(i)
         else:
             left.append(i)
+    # 2b. sparse feeds (tech, physics): headlines rarely overlap enough to link up, so leftovers that share a
+    # distinctive keyword form a story around it, best keyword first
+    left_set = set(left)
+    for _ in range(100):
+        # only words from the headline itself (not the teaser) with a high idf, so no generic filler word can bind unrelated items
+        cnt = collections.Counter(t for i in left_set for t in vec[i] if tf[i][t] >= 2.0 and idf[t] >= 2.0)
+        cand = [(c * idf[t], t) for t, c in cnt.items() if lv["min"] <= c <= max(8, len(rows) // 8)]
+        if not cand:
+            break
+        t = max(cand)[1]
+        members = [i for i in sorted(left_set) if t in vec[i] and tf[i][t] >= 2.0]
+        left_set -= set(members)
+        stories.append(members)
+    left = [i for i in left if i in left_set]
     # 3. related stories merge into broader topics (average-link agglomeration on centroids)
     groups = [{"ids": list(m), "stories": [list(m)]} for m in stories]
     for g in groups:
@@ -350,7 +382,7 @@ def build_topics(rows, baseline=(), max_topics=60):
                 sm = cos(groups[x]["cent"], groups[y]["cent"])
                 if sm > best:
                     best, pair = sm, (x, y)
-        if best < TOPIC_MERGE:
+        if best < lv["wmerge"]:
             break
         x, y = pair
         gx, gy = groups[x], groups.pop(y)
@@ -359,10 +391,217 @@ def build_topics(rows, baseline=(), max_topics=60):
         gx["cent"] = centroid(gx["ids"])
     out = []
     for g in sorted(groups, key=lambda g: -len(g["ids"]))[:max_topics]:
-        out.append({"label": make_label(g["ids"]), "ids": g["ids"],
-                    "stories": [{"label": make_label(m), "ids": m} for m in sorted(g["stories"], key=len, reverse=True)]})
+        out.append({"label": label_or_fallback(g["ids"]), "ids": g["ids"],
+                    "stories": [{"label": label_or_fallback(m), "ids": m} for m in sorted(g["stories"], key=len, reverse=True)]})
     kept = {i for t in out for i in t["ids"]}
     return out, [i for i in vec if i not in kept]
+
+
+# ---------- ENGINE 2: topics by meaning (optional, needs fastembed) ----------
+# Separate from the word engine above: no word counts, no stopwords. Headlines are compared only through their
+# embedding vectors, and a topic is named by its most central real headline.
+
+EMB_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"   # 384 dims, ~220 MB, Apache 2.0, DE+EN
+_embedder, _embed_lock = None, threading.Lock()
+
+
+def embeddings_available():
+    try:
+        import fastembed, numpy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def embed_rows(c, rows):
+    """Optional: {item_id: unit vector} for rows, from a small local multilingual model (fastembed/ONNX, CPU).
+    Vectors are cached in the profile database, so each headline is embedded once."""
+    global _embedder
+    import numpy as np
+    ids = [r["id"] for r in rows]
+    have = {}
+    for k in range(0, len(ids), 500):
+        part = ids[k:k + 500]
+        for r in c.execute(f"SELECT item_id, vec FROM embeddings WHERE item_id IN ({','.join('?' * len(part))})", part):
+            have[r["item_id"]] = np.frombuffer(r["vec"], dtype=np.float32)
+    todo = [r for r in rows if r["id"] not in have]
+    if todo:
+        with _embed_lock:
+            if _embedder is None:
+                from fastembed import TextEmbedding
+                _embedder = TextEmbedding(EMB_MODEL)
+            vecs = list(_embedder.embed([CLUSTER_TITLE_NOISE.sub("", r["title"] or "") or "-" for r in todo]))
+        for r, v in zip(todo, vecs):
+            v = (v / (np.linalg.norm(v) or 1.0)).astype(np.float32)
+            have[r["id"]] = v
+            c.execute("INSERT OR REPLACE INTO embeddings VALUES(?,?)", (r["id"], v.tobytes()))
+        c.commit()
+    return have
+
+
+def topics_by_meaning(rows, emb, level="balanced"):
+    lv = LEVELS.get(level, LEVELS["balanced"])
+    max_topics = lv["max"]
+    """rows: dicts with id, title, source_id; emb: {id: unit vector}. Returns ([{label, ids, stories}], unassigned_ids)
+    in the same shape as topics_by_words."""
+    import numpy as np
+    by = {r["id"]: r for r in rows}
+    ids = sorted(i for i in by if i in emb)
+    if len(ids) < lv["min"]:
+        return [], ids
+    E = np.stack([emb[i] for i in ids])
+    n = len(ids)
+    # 1. nearest-neighbour graph over semantic similarity
+    adj = collections.defaultdict(dict)
+    for a in range(0, n, 400):
+        S = E[a:a + 400] @ E.T
+        for r in range(S.shape[0]):
+            S[r, a + r] = -1
+            for col in np.argpartition(-S[r], min(TOPIC_KNN, n - 1))[:TOPIC_KNN]:
+                if S[r, col] >= lv["edge"]:
+                    adj[a + r][int(col)] = adj[int(col)][a + r] = max(adj[a + r].get(int(col), 0), float(S[r, col]))
+    # 2. communities by label propagation (ties broken by index, so runs are reproducible)
+    label = list(range(n))
+    for _ in range(12):
+        changed = 0
+        for i in range(n):
+            if adj[i]:
+                votes = collections.Counter()
+                for j, sm in adj[i].items():
+                    votes[label[j]] += sm
+                best = max(votes.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+                if best != label[i]:
+                    label[i], changed = best, changed + 1
+        if not changed:
+            break
+    comm = collections.defaultdict(list)
+    for i in range(n):
+        comm[label[i]].append(i)
+    stories = [m for m in sorted(comm.values(), key=len, reverse=True) if len(m) >= lv["min"]][:150]
+    taken = {i for m in stories for i in m}
+    # 3. leftovers join the story whose centroid they are closest to
+    def unit(m):
+        c = E[m].sum(axis=0)
+        return c / (np.linalg.norm(c) or 1.0)
+    if stories:
+        C = np.stack([unit(m) for m in stories])
+        for i in range(n):
+            if i not in taken:
+                sims = C @ E[i]
+                k = int(sims.argmax())
+                if sims[k] >= lv["attach"]:
+                    stories[k].append(i)
+                    taken.add(i)
+    # 4. close stories merge into broader topics (average link on centroids)
+    groups = [{"m": list(m), "stories": [list(m)]} for m in stories]
+    while len(groups) > 1:
+        C = np.stack([unit(g["m"]) for g in groups])
+        S = C @ C.T
+        np.fill_diagonal(S, -1)
+        x, y = np.unravel_index(int(S.argmax()), S.shape)
+        if S[x, y] < lv["merge"]:
+            break
+        x, y = min(x, y), max(x, y)
+        gy = groups.pop(y)
+        groups[x]["m"] += gy["m"]
+        groups[x]["stories"] += gy["stories"]
+
+    def name(m):   # the most central headline, cleaned up and shortened
+        k = int((E[m] @ unit(m)).argmax())
+        return shorten(CLUSTER_TITLE_NOISE.sub("", by[ids[m[k]]]["title"] or ""), 70)
+
+    out = []
+    for g in sorted(groups, key=lambda g: -len(g["m"]))[:max_topics]:
+        out.append({"label": name(g["m"]), "ids": [ids[i] for i in g["m"]],
+                    "stories": [{"label": name(m), "ids": [ids[i] for i in m]}
+                                for m in sorted(g["stories"], key=len, reverse=True)]})
+    kept = {i for t in out for i in t["ids"]}
+    return out, [i for i in by if i not in kept]
+
+
+_tsne_cache = {}
+
+
+def tsne(X, dim=2, perplexity=30, iters=500, seed=0):
+    """t-SNE in plain numpy (no scikit-learn): keeps close headlines close, so clusters show up as islands.
+    Exact O(n^2) per step, fine for a few thousand points. Deterministic."""
+    import numpy as np
+    n = len(X)
+    if n < 6:
+        return np.zeros((n, dim))
+    Xc = (X - X.mean(axis=0)).astype(np.float64)
+    _, _, Vt = np.linalg.svd(Xc, full_matrices=False)
+    Z = Xc @ Vt[:min(50, Vt.shape[0])].T                   # first reduce to <=50 dimensions
+    sq = (Z ** 2).sum(axis=1)
+    D = np.maximum(sq[:, None] + sq[None, :] - 2 * Z @ Z.T, 0)
+    target = np.log(min(perplexity, (n - 1) / 3))
+    beta, lo, hi = np.full(n, 1.0 / (np.median(D[D > 0]) or 1.0)), np.zeros(n), np.full(n, np.inf)
+    for _ in range(50):                                    # per-point bandwidth so each has the same perplexity
+        P = np.exp(-D * beta[:, None])
+        np.fill_diagonal(P, 0)
+        sP = P.sum(axis=1) + 1e-12
+        H = np.log(sP) + beta * (D * P).sum(axis=1) / sP
+        up = H > target
+        lo, hi = np.where(up, beta, lo), np.where(up, hi, beta)
+        beta = np.where(up, np.where(np.isinf(hi), beta * 2, (beta + hi) / 2), (beta + lo) / 2)
+    P = P / sP[:, None]
+    P = np.maximum((P + P.T) / (2 * n), 1e-12)
+    rng = np.random.RandomState(seed)
+    Y = rng.normal(0, 1e-4, (n, dim))
+    vel, gains = np.zeros_like(Y), np.ones_like(Y)
+    lr = max(n / 48, 50)
+    for it in range(iters):
+        ys = (Y ** 2).sum(axis=1)
+        num = 1.0 / (1.0 + np.maximum(ys[:, None] + ys[None, :] - 2 * Y @ Y.T, 0))
+        np.fill_diagonal(num, 0)
+        Q = np.maximum(num / num.sum(), 1e-12)
+        PQ = ((12.0 if it < 150 else 1.0) * P - Q) * num
+        grad = 4 * (PQ.sum(axis=1)[:, None] * Y - PQ @ Y)
+        gains = np.where(np.sign(grad) != np.sign(vel), gains + 0.2, gains * 0.8).clip(0.01)
+        vel = (0.5 if it < 150 else 0.8) * vel - lr * gains * grad
+        Y += vel
+        Y -= Y.mean(axis=0)
+    return Y
+
+
+def embedding_map(emb, tps, by_id, dim=3, projection=None):
+    """Debug view: every embedded headline reduced to 3D, two ways. `pca` keeps the directions of largest overall
+    spread; `sep` keeps the directions that best separate the topic centroids from each other."""
+    import numpy as np
+    ids = [i for i in by_id if i in emb][:3000]
+    X = np.stack([emb[i] for i in ids])
+    topic_of = {i: k for k, t in enumerate(tps) for i in t["ids"]}
+
+    def scale(P):
+        return (P / (np.abs(P).max() or 1.0)).round(3).tolist()
+
+    mu = X.mean(axis=0)
+    _, S, Vt = np.linalg.svd(X - mu, full_matrices=False)
+    pca = scale((X - mu) @ Vt[:3].T)
+    var = float((S[:3] ** 2).sum() / (S ** 2).sum())
+    sep = pca
+    cents = np.stack([X[[ids.index(i) for i in t["ids"] if i in emb]].mean(axis=0) for t in tps]) if len(tps) >= 4 else None
+    if cents is not None:
+        cm = cents.mean(axis=0)
+        _, _, Vc = np.linalg.svd(cents - cm, full_matrices=False)
+        sep = scale((X - cm) @ Vc[:3].T)
+    out = {"pca": pca, "sep": sep}
+    if projection == "tsne":
+        key = (tuple(ids), dim)
+        if key not in _tsne_cache:
+            if len(_tsne_cache) > 4:
+                _tsne_cache.clear()
+            _tsne_cache[key] = tsne(X, dim)
+        Y = _tsne_cache[key]
+        out["tsne"] = scale(np.pad(Y, ((0, 0), (0, 3 - dim))))
+    return {**out, "var": round(var, 3), "ids": ids,
+            "topic": [topic_of.get(i, -1) for i in ids], "titles": [by_id[i]["title"] for i in ids],
+            "labels": [t["label"] for t in tps]}
+
+
+def build_topics(rows, baseline=(), emb=None, level="balanced"):
+    """Picks the engine: by meaning when embeddings are given, otherwise by words."""
+    return topics_by_meaning(rows, emb, level=level) if emb else topics_by_words(rows, baseline, level=level)
 
 
 def recluster(c):
@@ -742,6 +981,11 @@ class H(BaseHTTPRequestHandler):
                     except FileNotFoundError:
                         pass
                 return self.send({"ok": True})
+            if p == "/api/embeddings":
+                if method == "POST":
+                    c.execute("INSERT OR REPLACE INTO settings VALUES('embeddings',?)", ("1" if self.json_body().get("enabled") else "0",))
+                    c.commit()
+                return self.send({"enabled": c.setting("embeddings") == "1", "available": embeddings_available(), "model": EMB_MODEL})
             if method == "GET" and p == "/api/mute":
                 hidden = c.execute("SELECT COUNT(*) FROM items i JOIN sources s ON s.id=i.source_id "
                                    "WHERE s.enabled=1 AND muted(i.title, i.tags)").fetchone()[0]
@@ -885,7 +1129,13 @@ class H(BaseHTTPRequestHandler):
                 base = [r[0] for r in c.execute(
                     "SELECT i.title FROM items i JOIN sources s ON s.id=i.source_id WHERE s.enabled=1 AND i.published<? AND i.published>=?",
                     (int(time.time()) - days * 86400, int(time.time()) - 60 * 86400))]
-                tps, rest = build_topics([dict(r) for r in rows], base)
+                emb = None
+                if c.setting("embeddings") == "1" and embeddings_available():
+                    try:
+                        emb = embed_rows(c, [dict(r) for r in rows])
+                    except Exception as e:
+                        print("embeddings failed, using keywords only:", e)
+                tps, rest = build_topics([dict(r) for r in rows], base, emb=emb, level=q.get("detail", "balanced"))
                 now = time.time()
                 out = [{"label": t["label"], "n": len(t["ids"]),
                         "sources": len({by_id[i]["source_id"] for i in t["ids"]}),
@@ -893,8 +1143,11 @@ class H(BaseHTTPRequestHandler):
                         "unread": sum(1 for i in t["ids"] if not by_id[i]["read"]),
                         "items": [item_json(by_id[i]) for i in t["ids"]],
                         "stories": [{"label": st["label"], "ids": st["ids"]} for st in t["stories"]]} for t in tps]
-                return self.send({"total": len(rows), "days": days, "topics": out,
-                                  "other": [item_json(by_id[i]) for i in rest]})
+                res = {"total": len(rows), "days": days, "topics": out, "engine": "embeddings" if emb else "keywords",
+                       "other": [item_json(by_id[i]) for i in rest]}
+                if q.get("debug") and emb:
+                    res["map"] = embedding_map(emb, tps, by_id, 2 if q.get("dim") == "2" else 3, q.get("proj"))
+                return self.send(res)
             if method == "GET" and p == "/api/overview":
                 per = min(int(q.get("per", 8)), 50)
                 srcs = c.execute("SELECT * FROM sources WHERE enabled=1 ORDER BY position, id").fetchall()

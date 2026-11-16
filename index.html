@@ -77,6 +77,13 @@ main.wide{max-width:1240px}
 #map g.b:hover circle{stroke-width:4}#map g.b.sel circle{stroke:var(--fg);stroke-width:3.5}
 #map text{fill:var(--fg);text-anchor:middle;pointer-events:none;font-weight:600}
 #map text.c{font-weight:400;opacity:.75}
+#dbg{position:fixed;inset:0;background:var(--bg);z-index:60;display:none;flex-direction:column}#dbg.open{display:flex}
+#dbg .top{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bd,#8884);flex-wrap:wrap;font-size:13px}
+#dbg .body{flex:1;display:flex;min-height:0}#dbg canvas{flex:1;min-width:0;cursor:grab;touch-action:none}
+#dbg .leg{width:260px;overflow:auto;border-left:1px solid var(--bd,#8884);padding:6px;font-size:12px}
+#dbg .leg div{padding:2px 4px;cursor:pointer;border-radius:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#dbg .leg div:hover,#dbg .leg div.on{background:#8883}
+#dbg .leg i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+#dbgtip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid #8888;padding:4px 7px;font-size:12px;border-radius:5px;max-width:360px;display:none;z-index:70}
 .tbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--mut);font-size:13px}
 .tbar .sw{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--acc);vertical-align:-2px}
 .tpanel{border-top:2px solid var(--acc);margin-top:14px;padding-top:6px}
@@ -110,6 +117,7 @@ main.wide{max-width:1240px}
 
 <div id="toast"></div>
 
+<div id="dbg"><div class="top"><b>Embedding map</b><select id="dproj"><option value="tsne">Projection: t-SNE (best for clusters)</option><option value="sep">Projection: topic separation</option><option value="pca">Projection: overall spread (PCA)</option></select><select id="ddim"><option value="3">3D</option><option value="2">2D</option></select><span id="dinfo" style="color:var(--mut)"></span><span style="flex:1"></span><span style="color:var(--mut)">drag = rotate (2D: pan) · wheel = zoom · click legend = highlight</span><button id="dclose">Close</button></div><div class="body"><canvas id="dcv"></canvas><div class="leg" id="dleg"></div></div></div><div id="dbgtip"></div>
 <div id="settings"><div class="in">
   <div style="display:flex;gap:8px;align-items:center"><h2 style="margin:0">Sources</h2><label style="flex:1;display:flex;gap:6px;align-items:center;font-size:14px;color:var(--mut)">of profile <select id="sprof" title="Which profile's sources, muted words and order you are editing"></select></label><button id="p-del" title="Delete this profile with all its sources and articles">Delete profile</button><button id="sclose">Done</button></div>
   <p style="color:var(--mut);font-size:14px">Drag rows to set the order. The first checkbox of a row marks it for the bulk buttons (Remove, Move, Copy); the second enables or disables the source. The “paywall” box marks all of a source's articles as paywalled, for feeds that don't flag them individually.</p>
@@ -118,6 +126,9 @@ main.wide{max-width:1240px}
   <h3 style="margin:18px 0 4px">Profiles</h3>
   <p style="color:var(--mut);font-size:14px;margin:0 0 6px">Each profile is its own database: its own sources, articles, muted words and read state. Use one for a broad view of the world (where topic clustering shines) and others for specialised feeds. Everything on this screen (sources, muted words, order, import and export) applies to the profile chosen at the top.</p>
   <div class="add"><input id="p-name" placeholder="New profile name, e.g. Physics"><label>Sources (optional OPML) <input id="p-opml" type="file" accept=".opml,.xml"></label><button id="p-btn">Create</button></div>
+  <h3 style="margin:18px 0 4px">Topic detection</h3>
+  <label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="emb"> Use a local language model (embeddings) for this profile</label>
+  <p style="color:var(--mut);font-size:14px;margin:4px 0 6px" id="embnote"></p>
   <h3 style="margin:18px 0 4px">Muted words</h3>
   <p style="color:var(--mut);font-size:14px;margin:0 0 6px">Hides items whose headline or feed tags contain the word at the start of a word: <code>fußball</code> also hides “Fußballer”, but not “Transport”. Use <code>*sport</code> to match anywhere (“Wintersport”). <span id="mhidden"></span></p>
   <div class="add"><input id="m-in" placeholder="e.g. fußball, bundesliga, *sport, formel 1"><button id="m-btn">Mute</button></div>
@@ -142,6 +153,7 @@ async function api(p,body,method){
   else if(method)o.method=method;
   const r=await fetch('/api'+p,o);if(!r.ok){let m=await r.text();try{m=JSON.parse(m).error||m}catch(e){}throw new Error(m)}return r.json();
 }
+let detail=['broad','fine'].includes(localStorage.detail)?localStorage.detail:'balanced';
 let view='topics', lang='', unread=false, q='', srcFilter=null;
 let nopay=localStorage.nopay==='1', yt=({'1':'only','only':'only','no':'no'})[localStorage.yt]||'', days=+localStorage.days||3, selTopic=null, group=localStorage.group!=='0', sort=localStorage.sort||'new';
 const ago=ts=>{const d=Date.now()/1000-ts;if(d<3600)return Math.max(1,Math.round(d/60))+' min';if(d<86400)return Math.round(d/3600)+' h';if(d<604800)return Math.round(d/86400)+' d';return new Date(ts*1000).toLocaleDateString()};
@@ -240,19 +252,77 @@ function pack(items){   // items: [{r}] sorted big→small; greedy placement on 
     }
   }
 }
+
+// ---- debug: 3D map of the embeddings ----
+const dbg={rx:-.5,ry:.6,zoom:1,px:0,py:0,hi:null,m:null,pts:[]};
+const dcol=k=>k<0?'hsl(0 0% 55% / .55)':`hsl(${(k*137.5)%360} 70% 50%)`;
+function dbgDraw(){
+  const cv=$('#dcv'),dpr=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+  if(cv.width!==w*dpr||cv.height!==h*dpr){cv.width=w*dpr;cv.height=h*dpr}
+  const g=cv.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,w,h);
+  const m=dbg.m;if(!m)return;
+  const P=m[$('#dproj').value];if(!P){g.fillStyle='#888';g.font='14px sans-serif';g.fillText('No '+$('#dproj').value+' data from the server. Restart the server so it has the new code, then hard-refresh.',20,30);return}const cx=Math.cos(dbg.rx),sx=Math.sin(dbg.rx),cy=Math.cos(dbg.ry),sy=Math.sin(dbg.ry),sc=Math.min(w,h)*.42*dbg.zoom;
+  const flat=$('#ddim').value==='2';
+  dbg.pts=P.map(([x,y,z],i)=>{
+    if(flat)return{i,sx:w/2+dbg.px+x*sc*1.3,sy:h/2+dbg.py+y*sc*1.3,z:0,f:1};   // 2D: the first two axes, no rotation
+    const x1=x*cy+z*sy,z1=-x*sy+z*cy,y1=y*cx-z1*sx,z2=y*sx+z1*cx;const f=1/(1.8-z2*.5);return{i,sx:w/2+x1*sc*f,sy:h/2+y1*sc*f,z:z2,f}});
+  dbg.pts.sort((a,b)=>a.z-b.z);
+  for(const p of dbg.pts){const k=m.topic[p.i],dim=dbg.hi!==null&&dbg.hi!==k;
+    g.globalAlpha=dim?.12:1;g.fillStyle=dcol(k);g.beginPath();g.arc(p.sx,p.sy,(k<0?2.2:3.4)*p.f*(dbg.hi===k?1.5:1),0,7);g.fill()}
+  g.globalAlpha=1;
+}
+async function dbgLoad(){
+  const proj=$('#dproj').value,dim=$('#ddim').value;
+  $('#dinfo').textContent=proj==='tsne'?'computing t-SNE… (a few seconds for large windows)':'loading…';
+  const d=await api('/topics?days='+days+(lang?'&lang='+lang:'')+(nopay?'&nopay=1':'')+(yt?'&yt='+yt:'')+'&detail='+detail+'&debug=1&dim='+dim+(proj==='tsne'?'&proj=tsne':''));
+  return d.map;
+}
+async function dbgOpen(){
+  $('#dbg').classList.add('open');
+  let m;try{m=await dbgLoad()}catch(e){$('#dinfo').textContent='Error: '+e.message;return}
+  if(!m){$('#dinfo').textContent='Embeddings are off or not installed for this profile.';return}
+  dbg.m=m;dbg.tdim=$('#ddim').value;dbg.hi=null;
+  $('#dinfo').textContent=`${m.ids.length} headlines · ${m.labels.length} topics`+($('#dproj').value==='tsne'?' · t-SNE keeps neighbours together; distances between islands are not meaningful':` · the 3 axes hold ${Math.round(100*m.var)}% of the variance`);
+  const leg=$('#dleg');leg.textContent='';
+  const cnt=new Array(m.labels.length).fill(0);m.topic.forEach(k=>{if(k>=0)cnt[k]++});
+  const row=(k,t)=>{const r=el('div');r.dataset.k=k;r.title=t;const i=el('i');i.style.background=dcol(k);r.append(i,document.createTextNode(t));
+    r.onclick=()=>{dbg.hi=dbg.hi===k?null:k;[...leg.children].forEach(c=>c.classList.toggle('on',+c.dataset.k===dbg.hi));dbgDraw()};leg.append(r)};
+  m.labels.forEach((l,k)=>row(k,`${cnt[k]} · ${l}`));row(-1,`${m.topic.filter(k=>k<0).length} · one-offs`);
+  dbgDraw();
+}
+(()=>{const cv=$('#dcv'),tip=$('#dbgtip');let drag=null;
+  cv.onpointerdown=e=>{drag=[e.clientX,e.clientY];cv.setPointerCapture(e.pointerId);cv.style.cursor='grabbing'};
+  cv.onpointerup=()=>{drag=null;cv.style.cursor='grab'};
+  cv.onpointermove=e=>{
+    if(drag){if($('#ddim').value==='2'){dbg.px+=e.clientX-drag[0];dbg.py+=e.clientY-drag[1]}else{dbg.ry+=(e.clientX-drag[0])*.008;dbg.rx+=(e.clientY-drag[1])*.008}drag=[e.clientX,e.clientY];dbgDraw();tip.style.display='none';return}
+    const r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;let best=null,bd=100;
+    for(let j=dbg.pts.length-1;j>=0;j--){const p=dbg.pts[j],d=(p.sx-x)**2+(p.sy-y)**2;if(d<bd){bd=d;best=p}}
+    if(best&&dbg.m){const k=dbg.m.topic[best.i];tip.textContent=dbg.m.titles[best.i]+'  ·  '+(k<0?'one-off':dbg.m.labels[k]);tip.style.left=e.clientX+12+'px';tip.style.top=e.clientY+12+'px';tip.style.display='block'}else tip.style.display='none'};
+  cv.onwheel=e=>{e.preventDefault();dbg.zoom=Math.min(6,Math.max(.4,dbg.zoom*(e.deltaY<0?1.1:.9)));dbgDraw()};
+  const reload=async()=>{try{if($('#dproj').value==='tsne'&&(!dbg.m||!dbg.m.tsne||dbg.tdim!==$('#ddim').value)){const m=await dbgLoad();if(m){dbg.m=m;dbg.tdim=$('#ddim').value;$('#dinfo').textContent=`${m.ids.length} headlines · ${m.labels.length} topics · t-SNE keeps neighbours together; distances between islands are not meaningful`}}else if($('#dproj').value!=='tsne')$('#dinfo').textContent=`${dbg.m.ids.length} headlines · ${dbg.m.labels.length} topics · the 3 axes hold ${Math.round(100*dbg.m.var)}% of the variance`;dbgDraw()}catch(e){$('#dinfo').textContent='Error: '+e.message}};
+  $('#dproj').onchange=$('#ddim').onchange=reload;$('#dclose').onclick=()=>$('#dbg').classList.remove('open');addEventListener('resize',dbgDraw);
+})();
 async function renderTopics(m){
-  const d=await api('/topics?days='+days+(lang?'&lang='+lang:'')+(nopay?'&nopay=1':'')+(yt?'&yt='+yt:''));
+  const d=await api('/topics?days='+days+(lang?'&lang='+lang:'')+(nopay?'&nopay=1':'')+(yt?'&yt='+yt:'')+'&detail='+detail);
   const bar=el('div','tbar');
   const ds=el('select');[[1,'Last 24 h'],[3,'Last 3 days'],[7,'Last 7 days']].forEach(([v,t])=>{const o=el('option','',t);o.value=v;ds.append(o)});
   ds.value=days;ds.onchange=()=>{days=+ds.value;localStorage.days=days;selTopic=null;render()};
+  const solo=d.other.length*2>d.total;   // no clusters at all: show every headline as its own bubble instead of one grey blob
+  const dt=el('select');dt.title='How finely headlines are split into topics';[['broad','Broad topics'],['balanced','Balanced'],['fine','Fine (small stories)']].forEach(([v,t])=>{const o=el('option','',t);o.value=v;dt.append(o)});
+  dt.value=detail;dt.onchange=()=>{detail=dt.value;localStorage.detail=detail;selTopic=null;render()};
   const clustered=d.topics.reduce((a,t)=>a+t.n,0);
-  bar.append(ds,el('span','',`${d.total} headlines → ${d.topics.length} topics (${Math.round(100*clustered/Math.max(d.total,1))}% belong to a topic; the grey bubble holds the ${d.other.length} one-offs)`));
+  bar.append(ds,dt,el('span','',solo?`${d.total} headlines → ${d.topics.length} topics; the ${d.other.length} one-offs are shown as single bubbles${d.engine==='embeddings'?' · by meaning':''}`:`${d.total} headlines → ${d.topics.length} topics (${Math.round(100*clustered/Math.max(d.total,1))}% belong to a topic; the grey bubble holds the ${d.other.length} one-offs)${d.engine==='embeddings'?' · by meaning':''}`));
   const lg=el('span');lg.append(el('span','sw'),document.createTextNode(' size = headlines · stronger fill = more of it in the last 12 h'));bar.append(lg);
+  if(d.engine==='embeddings'){const b3=el('button','','3D map');b3.title='Debug view of the embeddings';b3.onclick=dbgOpen;bar.append(b3)}
   m.append(bar);
   const shown=d.topics.filter(t=>!q||t.items.some(i=>i.title.toLowerCase().includes(q)||i.orig.toLowerCase().includes(q)));
-  if(!shown.length){m.append(el('div','empty','No topics found for this selection.'));return}
+  if(!shown.length&&!(solo&&d.other.length)){m.append(el('div','empty','No topics found for this selection.'));return}
   const nodes=shown.map(t=>({t,r:12+Math.sqrt(t.n)*9.5}));
-  if(d.other.length&&!q){   // one-offs: a grey bubble, drawn smaller than its true size so it does not dominate
+  if(solo){
+    d.other.filter(i=>!q||i.title.toLowerCase().includes(q)||i.orig.toLowerCase().includes(q)).forEach(i=>
+      nodes.push({t:{label:i.title,n:1,sources:1,fresh:0,items:[i],stories:[{label:i.source,ids:[i.id]}],solo:true},r:34}));
+    if(!nodes.length){m.append(el('div','empty','No headlines found for this selection.'));return}
+  }else if(d.other.length&&!q){   // one-offs: a grey bubble, drawn smaller than its true size so it does not dominate
     const bySrc=new Map();d.other.forEach(i=>{if(!bySrc.has(i.source))bySrc.set(i.source,[]);bySrc.get(i.source).push(i.id)});
     const t={label:'Everything else',n:d.other.length,sources:bySrc.size,fresh:0,items:d.other,other:true,
       stories:[...bySrc].sort((a,b)=>b[1].length-a[1].length).map(([label,ids])=>({label,ids}))};
@@ -271,12 +341,24 @@ async function renderTopics(m){
     const fresh=t.fresh/t.n;
     g.append(se('circle',{cx:n.x,cy:n.y,r:n.r,'fill-opacity':(.12+.38*fresh).toFixed(2),'stroke-opacity':.8}));
     const tt=se('title',{});tt.textContent=t.other?`${t.n} headlines that fit no topic`:`${t.label} — ${t.n} headlines, ${t.sources} sources, ${t.fresh} in last 12 h`;g.append(tt);
-    const words=t.other?['Everything','else']:t.label.split(' · ');
-    const lines=words.slice(0,n.r>48?3:2);
+    let words=t.other?['Everything','else']:t.label.split(' · ');
+    if(!t.other&&words.length===1&&t.label.length>22){   // a headline as name (meaning engine): wrap it into lines
+      const per=Math.max(9,Math.round(n.r/3.4));words=[];let cur='';
+      for(const w of t.label.split(/\s+/)){if(cur&&(cur+' '+w).length>per){words.push(cur);cur=w}else cur=cur?cur+' '+w:w}
+      if(cur)words.push(cur);
+    }
+    const lines=words.slice(0,n.r>60?5:n.r>48?4:3);if(words.length>lines.length)lines[lines.length-1]+='…';
     const room=2*n.r*.82;                       // usable text width inside the circle
     const longest=Math.max(...lines.map(w=>w.length));
     const fs=Math.max(8,Math.min(19,n.r/(words.length>1?3.6:3.2),room/(longest*.58)));
-    if(n.r>=26){
+    if(t.solo){   // single headline: show only its key words (no stopwords, longest/capitalised first, original order)
+      const SW=new Set('the a an and or but of in on at to for from with by as is are was were be been it its this that these those new how why what when who after before over into about says say said will can could may might has have had not no more most than also up out off via per vs your you we our their his her they them just now first one two year years week study scientists researchers physicists find finds found shows show reveals reveal using use used based key'.split(' '));
+      const ws=t.label.replace(/[^\p{L}\p{N}\s-]/gu,' ').split(/\s+/).filter(w=>w.length>2&&!SW.has(w.toLowerCase()));
+      const top=new Set(ws.map((w,i)=>[w,i]).sort((x,y)=>(y[0].length+(/^\p{Lu}/u.test(y[0])?3:0))-(x[0].length+(/^\p{Lu}/u.test(x[0])?3:0))).slice(0,3).map(x=>x[1]));
+      const ls=ws.filter((w,i)=>top.has(i));
+      const fs=8,maxc=Math.floor(2*n.r*.8/(fs*.55));
+      ls.forEach((w,k)=>{const tx=se('text',{x:n.x,y:n.y-(ls.length-1)*fs*.55+k*fs*1.15+fs*.3,'font-size':fs});tx.textContent=w.length>maxc?w.slice(0,maxc-1)+'…':w;g.append(tx)});
+    }else if(n.r>=26){
       const maxc=Math.floor(room/(fs*.58));
       const ls=lines.map(w=>w.length>maxc?w.slice(0,maxc-1)+'…':w);
       const y=n.y-(ls.length-1)*fs*.55+fs*.15;
@@ -416,7 +498,7 @@ async function loadSettings(){
   }
   updateBulk();
 }
-$('#sprof').onchange=async e=>{await switchProfile(e.target.value);loadSettings();loadMute()};
+$('#sprof').onchange=async e=>{await switchProfile(e.target.value);loadSettings();loadMute();loadEmb()};
 $('#p-del').onclick=async()=>{
   if(profile==='world'||!confirm('Delete profile '+profName(profile)+' with all its sources and articles?'))return;
   const gone=profile;
@@ -426,10 +508,16 @@ $('#p-del').onclick=async()=>{
 $('#p-btn').onclick=async()=>{
   const f=$('#p-opml').files[0];
   try{const d=await api('/profiles',{name:$('#p-name').value,opml:f?await f.text():undefined});
-    $('#p-name').value='';$('#p-opml').value='';await loadProfiles();await switchProfile(d.id);loadSettings();loadMute();
+    $('#p-name').value='';$('#p-opml').value='';await loadProfiles();await switchProfile(d.id);loadSettings();loadMute();loadEmb();
     toast(profName(d.id)+' created with '+d.added+' sources — fetching…')}
   catch(e){alert(e.message)}
 };
+async function loadEmb(){
+  const d=await api('/embeddings'),cb=$('#emb');cb.checked=d.enabled;cb.disabled=!d.available;
+  $('#embnote').innerHTML=d.available?`Groups headlines by meaning, also across German and English, instead of only by shared words. Runs on your CPU with ${d.model.split('/')[1]} (about 220 MB, downloaded on first use); each headline is embedded once. Best for specialised profiles such as tech or physics.`
+    :'Not installed. Run <code>pip install fastembed</code> and restart the server to enable it. Without it, topics are found from shared words only.';
+}
+$('#emb').onchange=async e=>{await api('/embeddings',{enabled:e.target.checked});toast(e.target.checked?'Embeddings on for this profile. The first topic view downloads the model and may take a moment.':'Embeddings off for this profile.')};
 async function loadMute(){
   const d=await api('/mute');const box=$('#mchips');box.textContent='';
   $('#mhidden').textContent=d.terms.length?`Currently hiding ${d.hidden} stored items.`:'';
@@ -442,7 +530,7 @@ async function addMute(raw){
 }
 $('#m-btn').onclick=async()=>{await addMute($('#m-in').value);$('#m-in').value='';loadMute()};
 $('#m-in').onkeydown=e=>{if(e.key==='Enter')$('#m-btn').click()};
-$('#cfg').onclick=()=>{$('#exp').href='/api/export-opml?profile='+profile;$('#settings').classList.add('open');loadSettings();loadMute()};
+$('#cfg').onclick=()=>{$('#exp').href='/api/export-opml?profile='+profile;$('#settings').classList.add('open');loadSettings();loadMute();loadEmb()};
 $('#sclose').onclick=()=>{$('#settings').classList.remove('open');render()};
 $('#a-btn').onclick=async()=>{const feed=$('#a-feed').value.trim();if(!feed)return;
   await api('/sources',{name:$('#a-name').value.trim(),feed,lang:$('#a-lang').value});$('#a-name').value=$('#a-feed').value='';loadSettings()};

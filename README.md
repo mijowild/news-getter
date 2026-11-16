@@ -6,11 +6,13 @@ Most news comes through feeds ranked by someone else's idea of what should hold 
 
 It runs on your own machine, reads the RSS/Atom feeds of independent outlets and blogs (German and English), and stores everything in local SQLite files, one per profile. When several outlets report the same story, it folds them into one row, so a day of news is a list of stories, not 40 copies of the same headline.
 
-Python 3 standard library only. No dependencies, no build step, one HTML file for the front end.
+Python 3 standard library only. No dependencies, no build step, one HTML file for the front end. One optional package (`fastembed`) adds topic detection by meaning, see [Topic map](#topic-map).
 
 ## Run
 
     python3 server.py        # then open http://127.0.0.1:8765
+
+For topic detection by meaning, run `pip install fastembed` first (optional; see [Topic map](#topic-map)). A virtual environment is a good idea: `python3 -m venv venv && venv/bin/pip install -r requirements.txt && venv/bin/python server.py`.
 
 - Listens on `127.0.0.1` only, so only your machine can reach it.
 - `PORT=9000 python3 server.py` changes the port.
@@ -67,26 +69,45 @@ The **Topics** view (the default) shows at one glance what the news is about. It
 
 - **Size** is the number of headlines in the topic; a **stronger fill** means more of it appeared in the last 12 hours.
 - **Click a bubble** to read its headlines underneath, grouped by sub-story ("midterm · Trump · Democrats" unfolds into the individual stories about it). Articles open in place, like everywhere else.
-- **The grey dashed bubble, "Everything else"**, holds the headlines that fit no topic (typically around half: single product tests, one-off blog posts). Click it to browse them grouped by source. It is drawn smaller than its true size so it does not dominate; the exact count is on the bubble.
+- **The grey dashed bubble, "Everything else"**, holds the headlines that fit no topic (single product tests, one-off blog posts). Click it to browse them grouped by source. It is drawn smaller than its true size so it does not dominate; the exact count is on the bubble.
+- **At least half of the headlines are always visible.** If more than half are one-offs, the grey bubble is replaced by one small bubble per headline, labelled with its key words (hover for the full headline).
+- **Detail** (dropdown next to the time window) sets how finely headlines are split: *Broad topics* (at least 4 headlines, up to 40 topics), *Balanced* (3, up to 60) or *Fine* (pairs of related headlines already form a topic, up to 120). It is remembered in the browser.
 - The **language, paywall and YouTube filters** and the **search box** apply here too (search dims the map down to topics with matching headlines and hides the grey bubble).
 
 ### How the clustering works
 
-Implemented in `build_topics` in `server.py`, served by `GET /api/topics`. Standard library only, no external services; it runs on every request and takes about a second for 3,000 headlines.
+`GET /api/topics` picks one of two **separate engines** per profile. They share no code paths: the fallback counts words, the optional one only looks at embedding vectors.
 
-1. **Vectors.** Each headline becomes a TF-IDF vector over its words (stemmed to 6 letters; headline words count double, teaser words once). The idf is measured over the window *plus the previous 60 days of headlines*, so everyday vocabulary ("Jahren", "heute") carries no weight, while words that suddenly appear a lot do.
-2. **Graph.** Every headline is linked to its closest few neighbours by cosine similarity.
-3. **Stories.** Label propagation finds communities in that graph: a group of headlines about the same event. A story needs at least 3 headlines.
-4. **Leftovers.** A headline outside every story joins the story it resembles most, if it resembles one at all.
-5. **Topics.** Related stories are merged (average-link on their centroids) into broader topics. Stories are kept as the drill-down level.
-6. **Labels.** A topic is named by its three heaviest words that recur across its headlines.
+**Engine 1: by words (default, no dependencies).** `topics_by_words` in `server.py`; runs on every request in about a second for 3,000 headlines.
 
-Tunables are the `TOPIC_*` constants at the top of that section: `TOPIC_MERGE` and `TOPIC_ATTACH` (lower = fewer, broader topics and a smaller grey bubble, at the cost of vaguer groups), `TOPIC_EDGE` (how similar two headlines must be to be linked) and `TOPIC_MIN` (smallest story).
+1. **Vectors.** Each headline becomes a TF-IDF vector over its words (stemmed to 6 letters; headline words count double, teaser words once). The idf is measured over the window *plus the previous 60 days of headlines*, so everyday vocabulary carries no weight.
+2. **Graph and stories.** Headlines are linked to their closest neighbours; label propagation finds communities (stories). Leftovers join the story they resemble most.
+3. **Keyword stories.** For sparse feeds (tech, physics), leftovers that share a distinctive word *from their headline* form a story around it.
+4. **Topics.** Related stories are merged (average-link on their centroids). A topic is named by its heaviest words that appear in several headlines and are rare enough to be specific (`LABEL_MIN_IDF`), so filler like "said" cannot name a topic.
+
+**Engine 2: by meaning (optional, per profile).** `topics_by_meaning` in `server.py`; needs `pip install fastembed`.
+
+- A small multilingual model (`paraphrase-multilingual-MiniLM-L12-v2`, about 220 MB, Apache 2.0, runs on the CPU via ONNX) turns each headline into a vector. Each headline is embedded once and cached in the profile database (`embeddings` table); the first topic view after enabling downloads the model and embeds the backlog.
+- The same story in different words, or in German and English, ends up close together. Headlines are linked to their nearest neighbours by cosine similarity, communities are found by label propagation, leftovers join the closest topic, close topics merge.
+- No word counts and no stopwords are involved. A topic is named by its **most central real headline**, shortened.
+- **Enable it** under Sources → *Topic detection* for the profile chosen at the top. Without `fastembed` the checkbox is greyed out and the word engine is used. If embedding fails at runtime, the server logs it and falls back to the word engine. The summary line says "by meaning" when engine 2 was used.
+
+Tunables: the `LEVELS` table at the top of the clustering section (smallest topic, number of topics, and the similarity thresholds for linking, attaching and merging, per Detail level).
+
+### Debug view: 3D map of the embeddings
+
+With embeddings on, the Topics bar has a **3D map** button. It plots every headline as a point, coloured by its topic (grey = one-off), with the topic list as legend (click to highlight; hover for the headline). Choose **3D** or **2D** (2D pans instead of rotating) and the projection:
+
+- **t-SNE** (default): keeps neighbours together, so topics appear as islands. Implemented in plain numpy, deterministic, a few seconds for thousands of headlines (cached). Distances between islands are not meaningful.
+- **Topic separation**: a linear projection onto the directions that best separate the topic centres.
+- **Overall spread (PCA)**: the directions of largest variance; honest but blurrier.
+
+It is served by `GET /api/topics?debug=1&dim=2|3&proj=tsne`.
 
 Limits:
-- German and English coverage of the same event is **not** merged (there is no translation), so you get e.g. "Bombendrohungen · Europa" and "bomb · threats · Europe" as two bubbles.
+- Without embeddings, German and English coverage of the same event is **not** merged (there is no translation).
 - Recurring series (daily news summaries, live-music streams, puzzles) show up as topics of their own.
-- Clustering is by shared vocabulary, not meaning: a topic can occasionally contain a loosely related headline.
+- Word engine: clustering is by shared vocabulary, not meaning, so a topic can occasionally contain a loosely related headline. Meaning engine: a 3D/2D plot is a lossy projection of 384 dimensions, so overlapping points on screen are not necessarily close.
 
 ## How story grouping works
 
@@ -105,6 +126,8 @@ The trade-offs: it won't join German and English versions of a story unless a na
 |---|---|
 | `server.py` | Server: feed fetching, parsing, clustering, storage, JSON API, scheduler |
 | `index.html` | Front end (plain HTML/CSS/JS, light and dark mode) |
+| `requirements.txt` | The one optional dependency, `fastembed` |
+| `.models/` | Downloaded embedding model (created on first use, not committed) |
 | `news.db` | The World profile: sources, order, items, muted words. Delete it to reset. Created automatically |
 | `news-<name>.db` | One file per additional profile |
 | `sources-<name>.opml` | Optional. Seeds a new profile of that name with these sources |
@@ -126,7 +149,8 @@ Every route acts on one profile, chosen with the `X-Profile` request header or a
 |---|---|
 | `GET /profiles`, `POST /profiles` | List profiles; create one (`{"name", "opml"?}`) |
 | `DELETE /profiles/<id>` | Delete a profile and its database (not `world`) |
-| `GET /topics?days=3&lang=&nopay=1&yt=` | Topic clusters: `{total, topics[{label, n, sources, fresh, unread, items, stories}], other}` |
+| `GET /topics?days=3&lang=&nopay=1&yt=&detail=balanced` | Topic clusters: `{total, engine, topics[{label, n, sources, fresh, unread, items, stories}], other}`. `detail` is `broad`, `balanced` or `fine`; `engine` is `keywords` or `embeddings`. Add `debug=1&dim=2&proj=tsne` for the 2D/3D map data |
+| `GET`/`POST /embeddings` | Per-profile switch for topic detection by meaning: `{enabled, available, model}` |
 | `GET /stats?lang=&nopay=1` | Per-source overview: last article, 7-day count, topics |
 | `GET /overview?per=8&lang=&nopay=1` | Sources in order with their latest items |
 | `GET /items?limit=&offset=&lang=&unread=1&nopay=1&q=&source=` | Timeline items, newest first, each with its `cluster` id |
