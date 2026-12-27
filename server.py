@@ -1080,6 +1080,24 @@ class H(BaseHTTPRequestHandler):
                 ET.indent(top)
                 return self.send(b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(top, encoding="utf-8"),
                                  ctype="text/x-opml", filename="news-getter-sources.opml")
+            if method == "GET" and p == "/api/export-all":
+                # one file with every profile: sources (as they are), muted words and read state; article texts are re-fetched
+                out = []
+                for pid in list_profiles():
+                    pc = db(pid)
+                    try:
+                        srcs = pc.execute("SELECT * FROM sources ORDER BY position, id").fetchall()
+                        reads = {}
+                        for r in pc.execute("SELECT s.feed AS feed, i.guid AS guid FROM items i JOIN sources s ON s.id=i.source_id WHERE i.read=1"):
+                            reads.setdefault(r["feed"], []).append(r["guid"])
+                        out.append({"id": pid, "mute": pc.mute_terms,
+                                    "sources": [{k: s[k] for k in ("name", "feed", "lang", "category", "note", "position", "enabled",
+                                                                   "paywall_mode", "site")} for s in srcs],
+                                    "read": [{"feed": f, "guids": g} for f, g in reads.items()]})
+                    finally:
+                        pc.close()
+                doc = {"format": "news-getter-backup", "version": 1, "exported": int(time.time()), "profiles": out}
+                return self.send(json.dumps(doc, ensure_ascii=False).encode(), ctype="application/json", filename="news-getter-backup.json")
             if method == "POST" and p == "/api/import-opml":
                 n = add_sources(c, parse_import(self.body().decode("utf-8-sig", "replace")))
                 threading.Thread(target=refresh_all, args=(profile,), daemon=True).start()
